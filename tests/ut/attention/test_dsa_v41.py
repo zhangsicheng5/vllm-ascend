@@ -11,6 +11,7 @@ import torch
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
 
 TOKENS, TOPK = 4, 512
@@ -390,3 +391,65 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+
+
+@pytest.mark.parametrize("num_heads", [64, 128])
+def test_a5_smla_metadata_uses_configured_query_heads(monkeypatch, num_heads):
+    """A5 SMLA plans must derive head counts from the model config.
+
+    The packaged mixed-quant MLA operator rejects (and plans tiling for)
+    ``num_heads_q`` values that disagree with the query tensor, so the A5
+    shared-plan builder must pass the configured ``num_attention_heads``
+    (divided by TP) instead of a fixed Flash-shape constant.
+    """
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=32),
+        cache_config=SimpleNamespace(block_size=8),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                sliding_window=4,
+                num_attention_heads=num_heads,
+                head_dim=512,
+                index_topk=8,
+            )
+        ),
+    )
+    spec = AscendSlidingWindowMLASpec(
+        block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32, sliding_window=4
+    )
+    builder = dsa_v41.AscendDSAV41SWAMetadataBuilder(
+        spec, ["model.layers.0.swa_cache"], config, torch.device("cpu")
+    )
+    builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(4, 1, dtype=torch.int32)
+    captured = []
+
+    def metadata(*args, **kwargs):
+        captured.append(kwargs)
+        return torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+
+    builder._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=metadata)
+    monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", lambda *a, **k: (torch.ones(1), torch.ones(1)))
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_input_tokens=3,
+        num_actual_tokens=3,
+        query_start_loc=torch.tensor([0, 2, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([3, 6], dtype=torch.int32),
+        slot_mapping=torch.zeros(3, dtype=torch.int64),
+        block_table_tensor=torch.zeros(2, 4, dtype=torch.int32),
+        positions=torch.tensor([1, 2, 5], dtype=torch.int64),
+        max_query_len=2,
+        max_seq_len=6,
+    )
+
+    req = builder.build(0, common)
+
+    assert req.a5_smla_plans and 0 in req.a5_smla_plans
+    assert captured, "the A5 SMLA metadata operator must be consulted"
+    for kwargs in captured:
+        assert kwargs["num_heads_q"] == num_heads
+        assert kwargs["num_heads_kv"] == 1
+        assert kwargs["head_dim"] == 512
