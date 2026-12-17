@@ -450,7 +450,7 @@ torch.library.define(
     "cu_seqlens_q=None, Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
     "Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
     'int quant_mode, float? softmax_scale=None, str layout_q="TND", str layout_kv="PA_BBND", bool '
-    "return_softmax_lse=False) -> (Tensor, Tensor)",
+    'return_softmax_lse=False, str smla_phase="unspecified") -> (Tensor, Tensor)',
 )
 
 
@@ -502,6 +502,7 @@ def _mixed_quant_sparse_flash_mla_fake(
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
+    smla_phase="unspecified",
 ):
     attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]
@@ -586,6 +587,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
+    smla_phase="unspecified",
 ):
     """Allocate outputs and pass the original inputs to the external DSL."""
     dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
@@ -622,6 +624,7 @@ def _mixed_quant_sparse_flash_mla_impl(
         layout_q=layout_q,
         layout_kv=layout_kv,
         return_softmax_lse=return_softmax_lse,
+        smla_phase=smla_phase,
         out=attn_out,
         lse=softmax_lse,
     )

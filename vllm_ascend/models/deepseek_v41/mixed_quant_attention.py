@@ -243,6 +243,15 @@ def _resolve_window_indices(q, metadata, window_size):
     return indices[: q.shape[0]], lengths[: q.shape[0]]
 
 
+def _smla_phase(swa) -> str:
+    """Batch phase from host metadata, including the zero-count capture path."""
+    prefills = int(swa.num_prefills)
+    decodes = int(swa.num_decodes)
+    if prefills:
+        return "mixed" if decodes else "prefill"
+    return "decode" if decodes else "unknown"
+
+
 def qsmla(
     q,
     ori_kv,
@@ -289,6 +298,7 @@ def qsmla(
         layout_q="TND",
         layout_kv="PA_BBND",
         return_softmax_lse=False,
+        smla_phase=_smla_phase(metadata.swa),
     )
     return output
 
